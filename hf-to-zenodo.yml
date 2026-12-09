@@ -1,0 +1,163 @@
+name: Copy Hugging Face dataset to Zenodo
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Check permissions, sizes and quotas without uploading
+        type: boolean
+        default: true
+      revision:
+        description: Hugging Face branch or commit SHA
+        type: string
+        default: main
+      include:
+        description: File path or glob (leave * to copy the whole dataset)
+        type: string
+        default: '*'
+
+permissions: {}
+
+concurrency:
+  group: zenodo-draft-24965716
+  cancel-in-progress: false
+
+jobs:
+  transfer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Install dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zenodo-venv"
+          "$RUNNER_TEMP/zenodo-venv/bin/python" -m pip install 'huggingface_hub>=1,<2' 'requests>=2,<3'
+
+      - name: Check and copy dataset files
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          ZENODO_TOKEN: ${{ secrets.ZENODO_TOKEN }}
+          HF_REVISION: ${{ inputs.revision }}
+          HF_INCLUDE: ${{ inputs.include }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          HF_HUB_DOWNLOAD_TIMEOUT: '120'
+          HF_XET_CHUNK_CACHE_SIZE_BYTES: '0'
+        run: |
+          "$RUNNER_TEMP/zenodo-venv/bin/python" -u - <<'PY'
+          import fnmatch
+          import hashlib
+          import os
+          import shutil
+          import tempfile
+          from pathlib import Path
+          from urllib.parse import quote, urlsplit
+
+          import requests
+          from huggingface_hub import HfApi, RepoFile, hf_hub_download
+
+          repo = "moshaoyu66/apkpure"
+          draft_url = "https://zenodo.org/api/deposit/depositions/24965716"
+          zenodo_token = os.environ.get("ZENODO_TOKEN")
+          if not zenodo_token:
+              raise SystemExit("Add the ZENODO_TOKEN repository secret first.")
+
+          def zenodo_json(method, url, **kwargs):
+              with zenodo.request(method, url, timeout=(15, 300),
+                                  allow_redirects=False, **kwargs) as response:
+                  if not 200 <= response.status_code < 300:
+                      raise SystemExit(f"Zenodo {method} {url}: HTTP {response.status_code}")
+                  return response.json()
+
+          def matches(entry, size, checksum):
+              return (entry.get("size") == size and
+                      (entry.get("checksum") or "").removeprefix("md5:") == checksum)
+
+          hf_token = os.environ.get("HF_TOKEN") or False
+          hf = HfApi(endpoint="https://huggingface.co", token=hf_token)
+          revision = hf.dataset_info(repo, revision=os.environ["HF_REVISION"]).sha
+          if not revision:
+              raise SystemExit("Hugging Face did not return a commit SHA.")
+          pattern = os.environ["HF_INCLUDE"]
+          files = sorted(
+              (entry for entry in hf.list_repo_tree(repo, repo_type="dataset",
+                                                    revision=revision, recursive=True)
+               if isinstance(entry, RepoFile) and entry.path != ".gitattributes"
+               and fnmatch.fnmatchcase(entry.path, pattern)),
+              key=lambda entry: entry.path,
+          )
+          if not files:
+              raise SystemExit(f"No dataset files match {pattern!r}.")
+          target_names = {entry.path.replace("/", "__"): entry for entry in files}
+          if len(target_names) != len(files):
+              raise SystemExit("Two source paths map to the same Zenodo filename.")
+
+          total_size = sum(entry.size for entry in files)
+          largest = max(files, key=lambda entry: entry.size)
+          print(f"Hugging Face commit: {revision}")
+          print(f"Selected: {len(files)} files, {total_size:,} bytes in total")
+          print(f"Largest file: {largest.path!r} ({largest.size:,} bytes)")
+
+          staging_root = os.environ["RUNNER_TEMP"]
+          with requests.Session() as zenodo:
+              zenodo.headers.update({
+                  "Authorization": f"Bearer {zenodo_token}",
+                  "User-Agent": "hf-to-zenodo-github-actions/1.0",
+              })
+              draft = zenodo_json("GET", draft_url)
+              bucket_url = draft.get("links", {}).get("bucket", "").rstrip("/")
+              bucket_parts = urlsplit(bucket_url)
+              if (bucket_parts.scheme != "https" or bucket_parts.netloc != "zenodo.org"
+                      or not bucket_parts.path.startswith("/api/files/")):
+                  raise SystemExit("The draft did not return a Zenodo file bucket URL.")
+              bucket = zenodo_json("GET", bucket_url)
+              if bucket.get("locked"):
+                  raise SystemExit("The Zenodo draft's file bucket is locked.")
+              existing = {entry["key"]: entry for entry in bucket["contents"]}
+              new_files = target_names.keys() - existing.keys()
+              final_count = len(existing) + len(new_files)
+              quota = bucket.get("quota_size") or 50_000_000_000
+              final_size = bucket["size"] + sum(target_names[name].size for name in new_files)
+              print(f"Projected draft: {final_count} files, {final_size:,} of {quota:,} bytes")
+              if final_count > 100 or final_size > quota:
+                  raise SystemExit("The selected files would exceed the Zenodo draft quota.")
+              max_upload = bucket.get("max_file_size")
+              if max_upload and any(target_names[name].size > max_upload for name in new_files):
+                  raise SystemExit(f"A file exceeds the bucket's single-file limit ({max_upload:,} bytes).")
+              free = shutil.disk_usage(staging_root).free
+              if free < largest.size + 512 * 1024**2:
+                  raise SystemExit(f"Runner has {free:,} free bytes. Use a runner with more disk space.")
+              for name in target_names.keys() & existing.keys():
+                  if target_names[name].size != existing[name]["size"]:
+                      raise SystemExit(f"Existing Zenodo file has a different size: {name!r}.")
+              if os.environ["DRY_RUN"].lower() == "true":
+                  print("Preflight passed. Run again with dry_run off and the SHA above to upload.")
+                  raise SystemExit(0)
+
+              for name, entry in target_names.items():
+                  print(f"Downloading {entry.path!r} ({entry.size:,} bytes)")
+                  with tempfile.TemporaryDirectory(dir=staging_root) as staging:
+                      path = Path(hf_hub_download(repo, entry.path, repo_type="dataset",
+                                                  revision=revision, local_dir=staging,
+                                                  token=hf_token))
+                      if path.stat().st_size != entry.size:
+                          raise SystemExit(f"Downloaded size does not match Hugging Face: {entry.path!r}.")
+                      with path.open("rb") as payload:
+                          checksum = hashlib.file_digest(payload, "md5").hexdigest()
+                      if name in existing:
+                          if not matches(existing[name], entry.size, checksum):
+                              raise SystemExit(f"Existing Zenodo file has different content: {name!r}.")
+                          print(f"Already verified on Zenodo: {name!r}")
+                          continue
+                      print(f"Uploading {name!r}")
+                      with path.open("rb") as payload:
+                          uploaded = zenodo_json(
+                              "PUT", f"{bucket_url}/{quote(name, safe='')}",
+                              headers={"Content-Type": "application/octet-stream",
+                                       "Content-Length": str(entry.size)},
+                              data=payload if entry.size else b"",
+                          )
+                      if not matches(uploaded, entry.size, checksum):
+                          raise SystemExit(f"Zenodo checksum or size did not match: {name!r}.")
+                      print(f"Verified on Zenodo: {name!r}")
+
+          print("Transfer complete. Review draft 24965716 on Zenodo.")
+          PY
